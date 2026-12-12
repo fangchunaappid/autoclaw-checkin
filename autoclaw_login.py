@@ -11,6 +11,9 @@
   python autoclaw_login.py PHONE CODE           # 指定手机号和验证码
   python autoclaw_login.py --note 主号          # 指定备注名（写进账号行）
   python autoclaw_login.py --verify             # 登录后校验 token 可用性
+  python autoclaw_login.py --browser            # 打开本机网页，在网页里填手机号和验证码
+  python autoclaw_login.py --browser --save-secret          # 登录成功后直接写进本仓库的 Secret AUTOCLAW_TOKENS
+  python autoclaw_login.py --browser --save-secret 用户名/仓库名
 
 输出（直接作为 AUTOCLAW_TOKENS 的一行）:
   备注|token|refresh_token|device_id
@@ -187,6 +190,131 @@ def verify(token):
     return False
 
 
+def run_browser_flow():
+    """--browser：打开一个本机网页让用户填手机号和验证码，页面提交后由本工具完成登录。
+    返回账号行；用户关闭页面或超时返回空串。页面只监听 127.0.0.1。"""
+    import html
+    import threading
+    import urllib.parse
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    result = {"line": "", "error": ""}
+
+    def page(message="", with_code=False, phone="", is_error=False):
+        body = PAGE_TEMPLATE
+        if with_code:
+            body = body.replace("<!--CODE_FORM-->", CODE_FORM)
+        return (body.replace("{{MESSAGE}}", html.escape(message))
+                    .replace("{{MESSAGE_CLASS}}", "err" if is_error else "msg")
+                    .replace("{{PHONE}}", html.escape(phone)))
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _send(self, body):
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path == "/done":
+                self._send(DONE_PAGE)
+                return
+            self._send(page())
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+            action = (form.get("action") or [""])[0]
+            phone_hint = (form.get("phone") or [""])[0]
+            try:
+                if action == "send":
+                    phone = normalize_phone(phone_hint)
+                    result["device_id"] = send_code(phone)
+                    self._send(page("验证码已发送，请查看手机短信。", with_code=True, phone=phone))
+                elif action == "login":
+                    phone = normalize_phone(phone_hint)
+                    code = normalize_code((form.get("code") or [""])[0])
+                    if not result.get("device_id"):
+                        raise ValueError("请先获取验证码")
+                    credentials = login_with_code(phone, code, result.get("device_id", ""))
+                    note = (form.get("note") or [""])[0].strip()
+                    result["line"] = "|".join([note or mask_phone(phone), credentials["token"],
+                                               credentials["refresh_token"], credentials["device_id"]])
+                    self._send(DONE_PAGE)
+                else:
+                    self._send(page())
+            except ValueError as error:
+                self._send(page(str(error), with_code="device_id" in result, phone=phone_hint, is_error=True))
+            except Exception as error:
+                result["error"] = str(error)
+                self._send(page("登录没有成功：%s" % error, with_code="device_id" in result,
+                                phone=phone_hint, is_error=True))
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    url = "http://127.0.0.1:%d/" % server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print("👉 已打开登录页面（本机 %s）。请在页面里输入手机号和短信验证码。" % url)
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    for _elapsed in range(60 * 10):
+        time.sleep(1)
+        if result["line"]:
+            break
+    server.shutdown()
+    if result["error"]:
+        raise RuntimeError(result["error"])
+    return result["line"]
+
+
+PAGE_TEMPLATE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoClaw 登录</title>
+<style>
+body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;margin:0;padding:48px 16px;color:#222}
+.card{max-width:420px;margin:0 auto;background:#fff;border-radius:12px;padding:28px 28px 24px;
+box-shadow:0 2px 12px rgba(0,0,0,.08)}h1{font-size:20px;margin:0 0 6px}
+p{color:#666;font-size:14px;margin:0 0 18px;line-height:1.6}
+label{display:block;font-size:13px;color:#555;margin:14px 0 6px}
+input{width:100%;box-sizing:border-box;font-size:16px;padding:10px 12px;border:1px solid #ccc;border-radius:8px}
+button{margin-top:20px;width:100%;font-size:16px;padding:12px;border:0;border-radius:8px;background:#2f6fed;color:#fff;cursor:pointer}
+.msg{margin-top:14px;font-size:14px;color:#2e7d32}.err{color:#c62828}
+</style></head><body><div class="card">
+<h1>🐾 AutoClaw 登录</h1>
+<p>输入手机号并获取短信验证码。登录成功后，凭据会自动保存到你的 GitHub 仓库，这个页面不会显示它。</p>
+<form method="post" action="/">
+<input type="hidden" name="action" value="send">
+<label>手机号</label><input name="phone" value="{{PHONE}}" placeholder="11 位手机号" autocomplete="tel" required>
+<button type="submit">获取验证码</button></form>
+<!--CODE_FORM-->
+<div class="msg {{MESSAGE_CLASS}}">{{MESSAGE}}</div>
+</div></body></html>"""
+
+CODE_FORM = """<form method="post" action="/">
+<input type="hidden" name="action" value="login">
+<input type="hidden" name="phone" value="{{PHONE}}">
+<label>短信验证码</label><input name="code" inputmode="numeric" maxlength="6" placeholder="6 位数字" autocomplete="one-time-code" required>
+<label>备注（可选，方便区分账号）</label><input name="note" placeholder="例如：主号">
+<button type="submit">登录</button></form>"""
+
+DONE_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>AutoClaw 登录成功</title>
+<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;margin:0;padding:64px 16px;color:#222}
+.card{max-width:420px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;box-shadow:0 2px 12px rgba(0,0,0,.08);text-align:center}
+h1{font-size:20px;margin:0 0 10px}p{color:#666;font-size:14px;line-height:1.7}</style></head>
+<body><div class="card"><h1>✅ AutoClaw 登录成功</h1>
+<p>凭据已经交给登录工具保存。可以关闭这个页面，回到对话窗口继续。</p></div></body></html>"""
+
+
 def main():
     args = sys.argv[1:]
     do_verify = "--verify" in args
@@ -212,6 +340,32 @@ def main():
     print("╔══════════════════════════════════════════╗")
     print("║ 🐾 AutoClaw 短信登录                      ║")
     print("╚══════════════════════════════════════════╝")
+
+    if "--browser" in args:
+        # --save-secret [仓库]：登录成功后把账号行直接写进仓库的 Secret，不在终端显示凭据
+        save_repo = None
+        if "--save-secret" in args:
+            save_repo = ""
+            try:
+                candidate = args[args.index("--save-secret") + 1].strip()
+                if candidate and not candidate.startswith("--"):
+                    save_repo = candidate
+            except Exception:
+                pass
+        env_line = run_browser_flow()
+        if not env_line:
+            print("❌ 没有完成登录（页面超时或被关闭）")
+            return 1
+        print("✅ 登录成功")
+        if save_repo is not None:
+            # save_repo 为空串表示写进本仓库（按 origin 远程地址确定）
+            import save_secret
+            save_secret.save_or_print("AUTOCLAW_TOKENS", env_line, save_repo, default_note=None)
+        else:
+            print("-" * 50)
+            print(env_line)
+            print("-" * 50)
+        return 0
 
     phone = normalize_phone(positional[0]) if positional else ""
     code = positional[1] if len(positional) > 1 else ""
