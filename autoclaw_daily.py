@@ -66,11 +66,15 @@ CLIENT_VERSION = "1.18.5"
 AUTH_EXPIRED_CODES = (410000, 400000, 401001)
 STORE_FILE = os.path.join(SCRIPT_DIR, "autoclaw_tokens.json")
 
-# 「活跃即发」类活动福利（登录奖励等）：没有领取接口，服务端在客户端启动登录时自动入账。
-# 判据以积分流水 metadata.event_type 前缀为主，activity_id 前缀只作兜底。
-ACTIVE_EVENT_TYPE_PREFIXES = ("autoclaw_user_active", "autoclaw_user_signup_day")
+# 活动福利：没有领取接口，由服务端在客户端登录时自动入账。
+# 真实流水里：签到活动奖励的 activity_id 是 autoclaw_checkin_daily（另带 checkin_date），
+# 新用户 1~7 天奖励的 activity_id 是 autoclaw_new_user_day_1_to_7_bonus…，event_type 形如
+# autoclaw_new_user_day_2_active。它们的 grant_date 是活动配置日期（2026-09-22），不是入账日期，
+# 不能用它判断「今天到没到账」；入账时间在 occurred_at / event_time 里。
+# 判据：入账时间是今天（北京时间），且 activity_id 或 event_type 带有活动前缀。
+ACTIVE_EVENT_TYPE_PREFIXES = ("autoclaw_user_active", "autoclaw_user_signup_day", "autoclaw_new_user_day")
 ACTIVE_ACTIVITY_PREFIXES = ("autoclaw_user_active_reward", "autoclaw_user_active_bonus",
-                            "autoclaw_new_user_day_1_to_7_bonus")
+                            "autoclaw_new_user_day_1_to_7_bonus", "autoclaw_checkin_daily")
 PROMOTION_SETTLE_SECONDS = 1.5
 
 CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -331,12 +335,34 @@ def today_key():
     return datetime.datetime.now(CN_TZ).strftime("%Y-%m-%d")
 
 
+def _entry_day(entry):
+    """这条流水的入账日期（北京时间），读不出来时返回空串。
+    优先用 metadata.event_time（秒级时间戳），其次用 occurred_at（ISO 时间，带 +08:00）。"""
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    stamp = str(meta.get("event_time") or "").strip()
+    if stamp.isdigit():
+        return datetime.datetime.fromtimestamp(int(stamp), CN_TZ).strftime("%Y-%m-%d")
+    text = str(entry.get("occurred_at") or "").strip()
+    # 形如 2026-12-13T00:00:08.145+08:00：取前 19 位（去掉小数秒）和末尾的时区，交给 fromisoformat
+    head, rest = text[:19], text[19:]
+    offset = ""
+    for index, char in enumerate(rest):
+        if char in "+-":
+            offset = rest[index:]
+            break
+    try:
+        moment = datetime.datetime.fromisoformat(head + offset)
+    except ValueError:
+        return ""
+    return moment.astimezone(CN_TZ).strftime("%Y-%m-%d")
+
+
 def _promotion_entry(entry, today):
-    """这条流水是不是今天的「活跃即发」入账；命中返回积分值。"""
+    """这条流水是不是今天的活动福利入账；命中返回积分值。"""
     if not isinstance(entry, dict):
         return None
     meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
-    if str(meta.get("grant_date") or "") != today:
+    if _entry_day(entry) != today:
         return None
     event_type = str(meta.get("event_type") or "")
     activity_id = str(meta.get("activity_id") or "")
