@@ -14,6 +14,7 @@
   python autoclaw_login.py --browser            # 打开本机网页，在网页里填手机号和验证码
   python autoclaw_login.py --browser --save-secret          # 登录成功后直接写进本仓库的 Secret AUTOCLAW_TOKENS
   python autoclaw_login.py --browser --save-secret 用户名/仓库名
+                                           # 多账号：登录成功后在页面里点「继续添加下一个账号」
 
 输出（直接作为 AUTOCLAW_TOKENS 的一行）:
   备注|token|refresh_token|device_id
@@ -190,16 +191,21 @@ def verify(token):
     return False
 
 
-def run_browser_flow():
+def run_browser_flow(save=None):
     """--browser：打开一个本机网页让用户填手机号和验证码，页面提交后由本工具完成登录。
-    返回账号行；用户关闭页面或超时返回空串。页面只监听 127.0.0.1。"""
+    可以连续登录多个账号：每登录成功一个就调用 save(账号行) 保存，然后页面提示继续添加下一个。
+    save 返回给页面看的提示文字；save 为 None 时只在终端输出。
+    返回本次登录成功的账号行列表；一个都没登录成功时返回空列表。页面只监听 127.0.0.1。"""
     import html
     import threading
     import urllib.parse
     import webbrowser
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    result = {"line": "", "error": ""}
+    state = {"device_id": "", "lines": [], "last_request": time.time(), "finished": False}
+    # 保存动作放在主线程里做（GitHub 写入要几秒钟）。页面线程把账号行放进 pending，
+    # 主线程取走并保存，结果按账号行放进 results；页面线程等到自己那一行的结果再响应。
+    pending, results = [], {}
 
     def page(message="", with_code=False, phone="", is_error=False):
         body = PAGE_TEMPLATE
@@ -209,11 +215,16 @@ def run_browser_flow():
                     .replace("{{MESSAGE_CLASS}}", "err" if is_error else "msg")
                     .replace("{{PHONE}}", html.escape(phone)))
 
+    def done_page(message):
+        return (DONE_PAGE.replace("{{COUNT}}", str(len(state["lines"])))
+                        .replace("{{MESSAGE}}", html.escape(message)))
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
         def _send(self, body):
+            state["last_request"] = time.time()
             data = body.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -223,57 +234,83 @@ def run_browser_flow():
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path == "/done":
-                self._send(DONE_PAGE)
-                return
-            self._send(page())
+            if self.path.startswith("/next"):
+                state["device_id"] = ""          # 下一个账号要重新获取验证码
+                self._send(page())
+            elif self.path.startswith("/finish"):
+                state["finished"] = True         # 用户点了「全部完成」
+                self._send(FINISH_PAGE)
+            else:
+                self._send(page())
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
             form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
             action = (form.get("action") or [""])[0]
             phone_hint = (form.get("phone") or [""])[0]
+            has_code = bool(state.get("device_id"))
             try:
                 if action == "send":
                     phone = normalize_phone(phone_hint)
-                    result["device_id"] = send_code(phone)
+                    state["device_id"] = send_code(phone)
                     self._send(page("验证码已发送，请查看手机短信。", with_code=True, phone=phone))
                 elif action == "login":
                     phone = normalize_phone(phone_hint)
                     code = normalize_code((form.get("code") or [""])[0])
-                    if not result.get("device_id"):
+                    if not has_code:
                         raise ValueError("请先获取验证码")
-                    credentials = login_with_code(phone, code, result.get("device_id", ""))
+                    credentials = login_with_code(phone, code, state.get("device_id", ""))
                     note = (form.get("note") or [""])[0].strip()
-                    result["line"] = "|".join([note or mask_phone(phone), credentials["token"],
-                                               credentials["refresh_token"], credentials["device_id"]])
-                    self._send(DONE_PAGE)
+                    line = "|".join([note or mask_phone(phone), credentials["token"],
+                                     credentials["refresh_token"], credentials["device_id"]])
+                    state["lines"].append(line)
+                    state["device_id"] = ""
+                    pending.append(line)
+                    for _wait in range(300):            # 最多等 60 秒
+                        if line in results:
+                            break
+                        time.sleep(0.2)
+                    self._send(done_page(results.get(line, "保存还没完成，请回到对话窗口查看。")))
                 else:
                     self._send(page())
             except ValueError as error:
-                self._send(page(str(error), with_code="device_id" in result, phone=phone_hint, is_error=True))
+                self._send(page(str(error), with_code=has_code, phone=phone_hint, is_error=True))
             except Exception as error:
-                result["error"] = str(error)
-                self._send(page("登录没有成功：%s" % error, with_code="device_id" in result,
+                state["error"] = str(error)
+                self._send(page("登录没有成功：%s" % error, with_code=has_code,
                                 phone=phone_hint, is_error=True))
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
     url = "http://127.0.0.1:%d/" % server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     print("👉 已打开登录页面（本机 %s）。请在页面里输入手机号和短信验证码。" % url)
+    print("   有多个账号时，登录成功后在页面里点「继续添加下一个账号」。")
     try:
         webbrowser.open(url)
     except Exception:
         pass
-    for _elapsed in range(60 * 10):
-        time.sleep(1)
-        if result["line"]:
-            break
-    server.shutdown()
-    if result["error"]:
-        raise RuntimeError(result["error"])
-    return result["line"]
+    try:
+        while True:
+            time.sleep(0.2)
+            if pending:
+                # 一笔新登录：由主线程保存，结果回传给页面
+                line = pending.pop(0)
+                message = "凭据已经交给登录工具保存。"
+                if save is not None:
+                    try:
+                        message = save(line) or message
+                    except Exception as error:
+                        message = "保存时出了问题：%s" % error
+                log("✅ 第 %d 个账号登录成功：%s" % (len(state["lines"]), line.split("|")[0]))
+                results[line] = message
+                state["last_request"] = time.time()
+            elif state.get("finished") or time.time() - state["last_request"] > (90 if state["lines"] else 600):
+                break                   # 点了「全部完成」就结束；否则登录过一个账号后页面 90 秒没动静、或一直没登录满 10 分钟时结束
+    finally:
+        server.shutdown()
+        server.server_close()           # 释放监听端口
+    return list(state["lines"])
 
 
 PAGE_TEMPLATE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -308,11 +345,24 @@ CODE_FORM = """<form method="post" action="/">
 
 DONE_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>AutoClaw 登录成功</title>
-<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;margin:0;padding:64px 16px;color:#222}
+<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;margin:0;padding:48px 16px;color:#222}
 .card{max-width:420px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;box-shadow:0 2px 12px rgba(0,0,0,.08);text-align:center}
-h1{font-size:20px;margin:0 0 10px}p{color:#666;font-size:14px;line-height:1.7}</style></head>
-<body><div class="card"><h1>✅ AutoClaw 登录成功</h1>
-<p>凭据已经交给登录工具保存。可以关闭这个页面，回到对话窗口继续。</p></div></body></html>"""
+h1{font-size:20px;margin:0 0 10px}p{color:#666;font-size:14px;line-height:1.7}
+.actions{display:flex;gap:12px;margin-top:22px}
+button{flex:1;font-size:16px;padding:12px;border:0;border-radius:8px;cursor:pointer}
+.primary{background:#2f6fed;color:#fff}.secondary{background:#eef1f5;color:#222}</style></head>
+<body><div class="card" id="card"><h1>✅ AutoClaw 登录成功</h1>
+<p>本次已登录 {{COUNT}} 个账号。{{MESSAGE}}</p>
+<div class="actions">
+<button class="primary" onclick="location.href='/next'">继续添加下一个账号</button>
+<button class="secondary" onclick="location.href='/finish'">全部完成</button>
+</div></div></body></html>"""
+
+FINISH_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>AutoClaw 登录完成</title>
+<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;margin:0;padding:60px 16px;color:#222}
+p{text-align:center;color:#666;font-size:15px}</style></head>
+<body><p>✅ 登录工具已经结束。可以关闭这个页面，回到对话窗口继续。</p></body></html>"""
 
 
 def main():
@@ -342,7 +392,7 @@ def main():
     print("╚══════════════════════════════════════════╝")
 
     if "--browser" in args:
-        # --save-secret [仓库]：登录成功后把账号行直接写进仓库的 Secret，不在终端显示凭据
+        # --save-secret [仓库]：每登录成功一个账号，就把它写进仓库的 Secret，不在终端显示凭据
         save_repo = None
         if "--save-secret" in args:
             save_repo = ""
@@ -352,19 +402,24 @@ def main():
                     save_repo = candidate
             except Exception:
                 pass
-        env_line = run_browser_flow()
-        if not env_line:
+
+        def save(line):
+            if save_repo is None:
+                # 没有指定 --save-secret：只把账号行输出到终端，由用户自己填写
+                print("-" * 50)
+                print(line)
+                print("-" * 50)
+                return "账号凭据已在终端输出。"
+            import save_secret
+            if save_secret.save_or_print("AUTOCLAW_TOKENS", line, save_repo, default_note=None):
+                return "凭据已写入 GitHub 仓库的 Secret「AUTOCLAW_TOKENS」。"
+            return "写入 Secret 失败，账号凭据已在终端输出，需要手动填写。"
+
+        lines = run_browser_flow(save)
+        if not lines:
             print("❌ 没有完成登录（页面超时或被关闭）")
             return 1
-        print("✅ 登录成功")
-        if save_repo is not None:
-            # save_repo 为空串表示写进本仓库（按 origin 远程地址确定）
-            import save_secret
-            save_secret.save_or_print("AUTOCLAW_TOKENS", env_line, save_repo, default_note=None)
-        else:
-            print("-" * 50)
-            print(env_line)
-            print("-" * 50)
+        print("✅ 本次共登录成功 %d 个账号" % len(lines))
         return 0
 
     phone = normalize_phone(positional[0]) if positional else ""
