@@ -61,29 +61,63 @@ class CheckinFlowTests(unittest.TestCase):
 
 
 class PromotionTests(unittest.TestCase):
-    def test_today_active_reward_entry_is_matched(self):
-        today = autoclaw_daily.today_key()
-        entry = {"amount": 30, "metadata": {"grant_date": today, "event_type": "autoclaw_user_active_reward"}}
-        self.assertEqual(autoclaw_daily._promotion_entry(entry, today), 30)
+    @staticmethod
+    def ledger_entry(amount, metadata, occurred_at="2026-12-13T00:00:08.145+08:00"):
+        """按真实流水的字段结构构造一条积分入账。"""
+        return {"amount": amount, "source": "campaign", "asset_type": "point", "mutation_type": "credit",
+                "occurred_at": occurred_at, "metadata": metadata}
 
-    def test_other_days_or_other_events_are_ignored(self):
-        entry = {"amount": 30, "metadata": {"grant_date": "2000-01-01",
-                                            "event_type": "autoclaw_user_active_reward"}}
-        self.assertIsNone(autoclaw_daily._promotion_entry(entry, autoclaw_daily.today_key()))
-        other = {"amount": 30, "metadata": {"grant_date": autoclaw_daily.today_key(),
-                                            "event_type": "daily_signin"}}
-        self.assertIsNone(autoclaw_daily._promotion_entry(other, autoclaw_daily.today_key()))
+    def test_real_checkin_reward_entry_is_matched(self):
+        # 真实流水：签到活动奖励（activity_id = autoclaw_checkin_daily），没有 grant_date
+        today = autoclaw_daily.today_key()
+        entry = self.ledger_entry(200, {"activity_id": "autoclaw_checkin_daily", "checkin_date": today,
+                                        "reward_source": "daily", "week_key": "2026-W50"})
+        with patch.object(autoclaw_daily, "_entry_day", return_value=today):
+            self.assertEqual(autoclaw_daily._promotion_entry(entry, today), 200)
+
+    def test_new_user_day_reward_is_matched_by_its_posting_time_not_grant_date(self):
+        # 真实流水：新用户第 2 天奖励的 grant_date 是活动配置日期 2026-09-22，入账时间在 event_time 里
+        today = autoclaw_daily.today_key()
+        entry = self.ledger_entry(1500, {"activity_id": "autoclaw_new_user_day_1_to_7_bonus_new_20260922",
+                                         "event_type": "autoclaw_new_user_day_2_active",
+                                         "grant_date": "2026-09-22", "event_time": "1797091208"})
+        self.assertEqual(autoclaw_daily._entry_day(entry), "2026-12-13")
+        with patch.object(autoclaw_daily, "_entry_day", return_value=today):
+            self.assertEqual(autoclaw_daily._promotion_entry(entry, today), 1500)
+
+    def test_plain_daily_signin_is_not_an_activity_reward(self):
+        # 纯「每日签到」入账（没有 activity_id）不算活动福利，否则每次签到都会被说成「福利已到账」
+        today = autoclaw_daily.today_key()
+        entry = self.ledger_entry(200, {"grant_id": "daily:daily_signin:957051:%s" % today,
+                                        "public_wallet_type": "reward"})
+        self.assertIsNone(autoclaw_daily._promotion_entry(entry, today))
+
+    def test_postings_of_other_days_are_ignored(self):
+        self.assertIsNone(autoclaw_daily._promotion_entry(self.ledger_entry(
+            200, {"activity_id": "autoclaw_checkin_daily", "checkin_date": "2026-12-12"},
+            occurred_at="2026-12-12T21:14:08.756+08:00"), "2026-12-13"))
+        self.assertIsNone(autoclaw_daily._promotion_entry(self.ledger_entry(
+            1500, {"activity_id": "autoclaw_new_user_day_1_to_7_bonus_new_20260922",
+                   "event_type": "autoclaw_new_user_day_1_active", "event_time": "1797081235"}), "2026-12-13"))
+
+    def test_posting_day_is_read_in_beijing_time(self):
+        self.assertEqual(autoclaw_daily._entry_day(
+            {"occurred_at": "2026-12-12T17:30:00.000+00:00"}), "2026-12-13")      # UTC 傍晚 = 北京次日
+        self.assertEqual(autoclaw_daily._entry_day({"occurred_at": "not a time"}), "")
+        self.assertEqual(autoclaw_daily._entry_day({}), "")
 
     def test_granted_points_are_summed_and_appended(self):
+        today = autoclaw_daily.today_key()
         entries = {"entries": [
-            {"amount": 10, "metadata": {"grant_date": autoclaw_daily.today_key(),
-                                        "activity_id": "autoclaw_new_user_day_1_to_7_bonus"}},
-            {"amount": 5, "metadata": {"grant_date": autoclaw_daily.today_key(),
-                                       "event_type": "autoclaw_user_active"}},
+            self.ledger_entry(1500, {"activity_id": "autoclaw_new_user_day_1_to_7_bonus_new_20260922",
+                                     "event_type": "autoclaw_new_user_day_2_active",
+                                     "event_time": "1797091208"}),
+            self.ledger_entry(200, {"activity_id": "autoclaw_checkin_daily", "checkin_date": today}),
         ]}
-        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 0, "data": entries})):
+        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 0, "data": entries})), \
+                patch.object(autoclaw_daily, "_entry_day", return_value=today):
             _new, _ok, message = autoclaw_daily.with_promotion({"access": "tok"}, False, True, "今天已签到")
-        self.assertIn("活动福利 +15 已到账", message)
+        self.assertIn("活动福利 +1700 已到账", message)
 
 
 class HeaderAndAccountTests(unittest.TestCase):
@@ -127,6 +161,80 @@ class HeaderAndAccountTests(unittest.TestCase):
         self.assertEqual(send.call_args.args, ("13000000000",))
         self.assertEqual(login.call_args.args, ("13000000000", 12345, "dev-1"))
         self.assertIn("主号|tok|r|dev-1", printed)
+
+
+class BrowserFlowTests(unittest.TestCase):
+    """--browser 页面要能连续登录多个账号：每登录成功一个就保存一次，点「全部完成」后结束。
+    发短信、登录、保存三步都被替换成假的，不会访问 AutoClaw 或 GitHub。"""
+
+    @staticmethod
+    def _post(base, **form):
+        import urllib.parse
+        import urllib.request
+        request = urllib.request.Request(base, data=urllib.parse.urlencode(form).encode("utf-8"))
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.read().decode("utf-8")
+
+    @staticmethod
+    def _get(base, path):
+        import urllib.request
+        with urllib.request.urlopen(base + path, timeout=10) as response:
+            return response.read().decode("utf-8")
+
+    def test_two_accounts_in_a_row_are_each_saved(self):
+        import contextlib
+        import io
+        import re
+        import threading
+        import time
+
+        saved, result, output = [], {}, io.StringIO()
+        devices = iter(("device-1", "device-2"))
+
+        def save(line):
+            saved.append(line)
+            return "SAVED:%s" % line.split("|")[0]
+
+        def run():
+            with contextlib.redirect_stdout(output):
+                result["lines"] = autoclaw_login.run_browser_flow(save)
+
+        with patch.object(autoclaw_login, "send_code", side_effect=lambda phone: next(devices)),                 patch.object(autoclaw_login, "login_with_code", side_effect=lambda phone, code, device: {
+                    "token": "tok-%s" % phone, "refresh_token": "rt-%s" % phone, "device_id": device}),                 patch("webbrowser.open"):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            base = ""
+            for _attempt in range(200):
+                time.sleep(0.05)
+                found = re.search(r"http://127\.0\.0\.1:\d+", output.getvalue())
+                if found:
+                    base = found.group(0)
+                    break
+            self.assertTrue(base, "登录页面没有启动")
+            try:
+                self.assertNotIn('name="code"', self._get(base, "/"))
+                page = self._post(base, action="send", phone="13000000001")
+                self.assertIn("验证码已发送", page)
+                page = self._post(base, action="login", phone="13000000001", code="012345", note="主号")
+                self.assertIn("本次已登录 1 个账号", page)
+                self.assertIn("SAVED:主号", page)
+                # 下一个账号从空表单开始，必须重新获取验证码
+                self.assertNotIn('name="code"', self._get(base, "/next"))
+                page = self._post(base, action="login", phone="13000000002", code="012345")
+                self.assertIn("请先获取验证码", page)
+                self._post(base, action="send", phone="13000000002")
+                page = self._post(base, action="login", phone="13000000002", code="012345")
+                self.assertIn("本次已登录 2 个账号", page)
+                self.assertIn("SAVED:130****0002", page)
+                page = self._post(base, action="send", phone="123")
+                self.assertIn("手机号格式不对", page)
+                self.assertIn("登录工具已经结束", self._get(base, "/finish"))
+            finally:
+                thread.join(timeout=10)
+        self.assertFalse(thread.is_alive(), "点了「全部完成」后登录工具应当结束")
+        self.assertEqual(saved, result["lines"])
+        self.assertEqual([line.split("|")[0] for line in saved], ["主号", "130****0002"])
+        self.assertEqual([line.split("|")[3] for line in saved], ["device-1", "device-2"])
 
 
 class PushResultTests(unittest.TestCase):
