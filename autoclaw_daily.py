@@ -391,6 +391,39 @@ def promotion_status(account):
     return {"granted": True, "points": sum(matched)}
 
 
+def points_balance(account):
+    """当前积分余额：每条流水带所属钱包的入账后余额（wallet_instance_balance_after），
+    流水按时间倒序，按钱包各取最新一条相加。读不出来返回 None。"""
+    try:
+        response = request("GET", USERAPI + LEDGERS_PATH, headers=signed_headers(account["access"]))
+        payload = json_of(response)
+    except Exception:
+        return None
+    if response.status_code != 200 or payload.get("code") not in (0, None):
+        return None
+    entries = ((payload.get("data") or {}).get("entries") or []) if isinstance(payload.get("data"), dict) else []
+    latest = {}
+    for entry in entries:
+        wallet_id = entry.get("wallet_id")
+        if not wallet_id or wallet_id in latest:
+            continue
+        meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        try:
+            latest[wallet_id] = int(meta.get("wallet_instance_balance_after"))
+        except (TypeError, ValueError):
+            pass
+    return sum(latest.values()) if latest else None
+
+
+def balance_note(account):
+    """当前积分余额的说明文字：'当前积分余额 N' 或 '积分余额读取失败'。
+    返回 (余额或 None, 说明文字)。"""
+    balance = points_balance(account)
+    if balance is None:
+        return None, "积分余额读取失败"
+    return balance, "当前积分余额 %d" % balance
+
+
 def trigger_login_active(account):
     """打一发客户端启动同款的「登录」user-info，触发活动福利发放；失败只记日志。"""
     if not account.get("access"):
@@ -593,7 +626,7 @@ def main():
     log("👥 账号数: %d" % len(accounts))
 
     force_push = _env("AUTOCLAW_FORCE_PUSH").lower() in ("1", "true", "yes")
-    lines, all_ok, any_new, any_account = [], True, False, False
+    lines, all_ok, any_new, any_account, balance_any = [], True, False, False, False
     for index, account in enumerate(accounts, 1):
         if ONLY and index != ONLY:
             continue
@@ -612,6 +645,10 @@ def main():
         try:
             new, ok, message = do_checkin(account)
             new, ok, message = with_promotion(account, new, ok, message)
+            balance, note = balance_note(account)
+            message = "%s；%s" % (message, note)
+            if balance is not None:
+                balance_any = True
             mark = "✅" if new else ("☑️" if ok else "❌")
             log("   %s %s" % (mark, message))
             lines.append("%s %s：%s" % (mark, name, message))
@@ -629,7 +666,7 @@ def main():
     # 防重复：本次运行没有任何新签到、也没有异常时，不推送
     # （首个触发源已推送过；本运行只是定时兜底的重复触发）
     if not NO_NOTIFY and not REFRESH_ONLY and any_account:
-        if any_new or not all_ok or force_push:
+        if any_new or not all_ok or force_push or balance_any:
             body = "%s\n🗓 %s\n——————————————\n%s" % (
                 summary_title, datetime.datetime.now(CN_TZ).strftime("%Y-%m-%d %A"), summary)
             if not all_ok:
@@ -637,7 +674,7 @@ def main():
             log("---- 推送内容 ----\n%s\n------------------" % body)
             notify_all(summary_title, body)
         else:
-            log("所有账号今日均已签到，跳过推送（避免重复）")
+            log("所有账号今日均已签到且余额未能读取，跳过推送（避免重复）")
     if not all_ok:
         return 1
     return 0
