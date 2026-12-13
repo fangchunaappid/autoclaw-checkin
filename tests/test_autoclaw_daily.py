@@ -120,6 +120,47 @@ class PromotionTests(unittest.TestCase):
         self.assertIn("活动福利 +1700 已到账", message)
 
 
+class BalanceTests(unittest.TestCase):
+    @staticmethod
+    def wallet_entry(wallet_id, balance_after, amount=100):
+        """按真实流水的字段结构构造一条带钱包余额的积分入账。"""
+        return {"amount": amount, "wallet_id": wallet_id,
+                "metadata": {"wallet_instance_balance_after": balance_after}}
+
+    def test_balance_is_summed_per_wallet_with_the_latest_entry(self):
+        # 流水按时间倒序：同一钱包只取最新一条的入账后余额，跨钱包相加
+        entries = {"entries": [
+            self.wallet_entry("wlt_a", 1500),
+            self.wallet_entry("wlt_b", 200),
+            self.wallet_entry("wlt_a", 900),      # 更早的 wlt_a 旧余额，不应被采用
+            self.wallet_entry("wlt_c", 10000),
+        ]}
+        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 0, "data": entries})):
+            self.assertEqual(autoclaw_daily.points_balance({"access": "tok"}), 11700)
+
+    def test_entries_without_balance_fields_give_unknown_balance(self):
+        entries = {"entries": [{"amount": 200, "wallet_id": "wlt_a", "metadata": {}}]}
+        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 0, "data": entries})):
+            self.assertIsNone(autoclaw_daily.points_balance({"access": "tok"}))
+
+    def test_balance_is_unknown_when_request_fails(self):
+        with patch.object(autoclaw_daily, "request", side_effect=RuntimeError("down")):
+            self.assertIsNone(autoclaw_daily.points_balance({"access": "tok"}))
+
+    def test_balance_is_unknown_on_business_error(self):
+        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 410000}, status_code=200)):
+            self.assertIsNone(autoclaw_daily.points_balance({"access": "tok"}))
+
+    def test_balance_note_text(self):
+        entries = {"entries": [self.wallet_entry("wlt_a", 12100)]}
+        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 0, "data": entries})):
+            self.assertEqual(autoclaw_daily.balance_note({"access": "tok"}),
+                             (12100, "当前积分余额 12100"))
+        with patch.object(autoclaw_daily, "request", side_effect=RuntimeError("down")):
+            self.assertEqual(autoclaw_daily.balance_note({"access": "tok"}),
+                             (None, "积分余额读取失败"))
+
+
 class HeaderAndAccountTests(unittest.TestCase):
     def test_signature_is_md5_of_app_id_timestamp_key(self):
         with patch.object(autoclaw_daily.time, "time", return_value=1_700_000_000):
