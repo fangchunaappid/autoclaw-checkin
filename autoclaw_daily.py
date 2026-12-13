@@ -626,7 +626,7 @@ def main():
     log("👥 账号数: %d" % len(accounts))
 
     force_push = _env("AUTOCLAW_FORCE_PUSH").lower() in ("1", "true", "yes")
-    lines, all_ok, any_new, any_account, balance_any = [], True, False, False, False
+    lines, all_ok, any_new, any_account = [], True, False, False
     for index, account in enumerate(accounts, 1):
         if ONLY and index != ONLY:
             continue
@@ -645,10 +645,10 @@ def main():
         try:
             new, ok, message = do_checkin(account)
             new, ok, message = with_promotion(account, new, ok, message)
+            # 余额只写进报告，不作为推送条件：主触发（00:05）签到后推送，
+            # 兜底运行发现「今天已签到」时不再重复推送
             balance, note = balance_note(account)
             message = "%s；%s" % (message, note)
-            if balance is not None:
-                balance_any = True
             mark = "✅" if new else ("☑️" if ok else "❌")
             log("   %s %s" % (mark, message))
             lines.append("%s %s：%s" % (mark, name, message))
@@ -666,7 +666,7 @@ def main():
     # 防重复：本次运行没有任何新签到、也没有异常时，不推送
     # （首个触发源已推送过；本运行只是定时兜底的重复触发）
     if not NO_NOTIFY and not REFRESH_ONLY and any_account:
-        if any_new or not all_ok or force_push or balance_any:
+        if any_new or not all_ok or force_push:
             body = "%s\n🗓 %s\n——————————————\n%s" % (
                 summary_title, datetime.datetime.now(CN_TZ).strftime("%Y-%m-%d %A"), summary)
             if not all_ok:
@@ -674,7 +674,7 @@ def main():
             log("---- 推送内容 ----\n%s\n------------------" % body)
             notify_all(summary_title, body)
         else:
-            log("所有账号今日均已签到且余额未能读取，跳过推送（避免重复）")
+            log("所有账号今日均已签到，跳过推送（避免重复）")
     if not all_ok:
         return 1
     return 0
