@@ -28,36 +28,97 @@ class CheckinFlowTests(unittest.TestCase):
         self.account = {"access": "tok", "refresh": "", "device_id": "", "note": "主号"}
 
     def test_new_checkin(self):
-        with patch.object(autoclaw_daily, "call_task_complete", return_value=fake(
+        with patch.object(autoclaw_daily, "checkin_via_card", return_value=None), \
+                patch.object(autoclaw_daily, "call_task_complete", return_value=fake(
                 {"code": 0, "data": {"success": True, "reward_points": 20}})), \
                 patch.object(autoclaw_daily, "with_promotion", side_effect=lambda a, new, ok, msg: (new, ok, msg)):
             self.assertEqual(autoclaw_daily.do_checkin(self.account), (True, True, "签到成功，获得 20 积分"))
 
     def test_already_completed(self):
-        with patch.object(autoclaw_daily, "call_task_complete", return_value=fake(
+        with patch.object(autoclaw_daily, "checkin_via_card", return_value=None), \
+                patch.object(autoclaw_daily, "call_task_complete", return_value=fake(
                 {"code": 0, "data": {"already_completed": True, "success": False}})):
             self.assertEqual(autoclaw_daily.do_checkin(self.account), (False, True, "今天已签到"))
 
     def test_expired_token_refreshes_and_retries(self):
         responses = iter([fake({"code": 410000}), fake({"code": 0, "data": {"success": True, "reward_points": 5}})])
         self.account["refresh"] = "r1"
-        with patch.object(autoclaw_daily, "call_task_complete", side_effect=lambda *a: next(responses)), \
+        with patch.object(autoclaw_daily, "checkin_via_card", return_value=None), \
+                patch.object(autoclaw_daily, "call_task_complete", side_effect=lambda *a: next(responses)), \
                 patch.object(autoclaw_daily, "refresh_account", return_value=True) as refresh:
             new, ok, _message = autoclaw_daily.do_checkin(self.account)
         self.assertTrue(new and ok)
         refresh.assert_called_once()
 
     def test_invalid_token_without_refresh_is_reported(self):
-        with patch.object(autoclaw_daily, "call_task_complete", return_value=fake({"code": 401001}, 401)):
+        with patch.object(autoclaw_daily, "checkin_via_card", return_value=None), \
+                patch.object(autoclaw_daily, "call_task_complete", return_value=fake({"code": 401001}, 401)):
             new, ok, message = autoclaw_daily.do_checkin(self.account)
         self.assertEqual((new, ok), (False, False))
         self.assertIn("autoclaw_login.py", message)
 
     def test_business_failure_is_reported(self):
-        with patch.object(autoclaw_daily, "call_task_complete", return_value=fake({"code": 500001, "msg": "busy"})):
+        with patch.object(autoclaw_daily, "checkin_via_card", return_value=None), \
+                patch.object(autoclaw_daily, "call_task_complete", return_value=fake({"code": 500001, "msg": "busy"})):
             new, ok, message = autoclaw_daily.do_checkin(self.account)
         self.assertEqual((new, ok), (False, False))
         self.assertIn("busy", message)
+
+
+class CardCheckinTests(unittest.TestCase):
+    """2.6 签到卡片：2026-12-17 起 task-list/task-complete 已 404，签到走 card + claim。"""
+
+    def setUp(self):
+        self.account = {"access": "tok", "refresh": "", "device_id": "", "note": "主号"}
+
+    def test_claim_success(self):
+        card = fake({"code": 0, "data": {"card_visible": True, "claim_status": "pending",
+                                         "daily": {"streak": {"projected_current_streak_days": 3}}}})
+        claim = fake({"code": 0, "data": {"result": "success", "claimed_amount": 300,
+                                          "streak": {"current_streak_days": 3}}})
+        with patch.object(autoclaw_daily, "request", side_effect=[card, claim]) as req:
+            new, ok, message = autoclaw_daily.checkin_via_card(self.account)
+        self.assertEqual((new, ok), (True, True))
+        self.assertIn("300", message)
+        self.assertIn("连签 3 天", message)
+        self.assertIn("/checkin/claim", req.call_args_list[1].args[1])
+        self.assertIn("client_request_id", req.call_args_list[1].kwargs["body"])
+
+    def test_already_claimed(self):
+        card = fake({"code": 0, "data": {"card_visible": True, "claim_status": "claimed",
+                                         "claimed_amount": 600}})
+        with patch.object(autoclaw_daily, "request", return_value=card):
+            self.assertEqual(autoclaw_daily.checkin_via_card(self.account),
+                             (False, True, "今天已签到，今日到账 600 积分"))
+
+    def test_route_missing_falls_back_to_legacy(self):
+        missing = fake({"error": "404 page not found"}, 404)
+        with patch.object(autoclaw_daily, "request", return_value=missing) as req:
+            self.assertIsNone(autoclaw_daily.checkin_via_card(self.account))
+        self.assertEqual(req.call_count, len(autoclaw_daily.CHECKIN_HOSTS))
+
+    def test_auth_expired_is_raised_for_refresh(self):
+        with patch.object(autoclaw_daily, "request", return_value=fake({"code": 410000}, 200)):
+            with self.assertRaises(autoclaw_daily.AuthExpired):
+                autoclaw_daily.checkin_via_card(self.account)
+
+    def test_partial_success_is_not_ok(self):
+        card = fake({"code": 0, "data": {"card_visible": True, "claim_status": "pending"}})
+        claim = fake({"code": 0, "data": {"result": "partial_success", "claimed_amount": 200}})
+        with patch.object(autoclaw_daily, "request", side_effect=[card, claim]):
+            new, ok, message = autoclaw_daily.checkin_via_card(self.account)
+        self.assertEqual((new, ok), (True, False))
+        self.assertIn("部分到账", message)
+
+    def test_do_checkin_refreshes_once_then_succeeds(self):
+        self.account["refresh"] = "r1"
+        with patch.object(autoclaw_daily, "checkin_via_card",
+                          side_effect=[autoclaw_daily.AuthExpired(), (False, True, "今天已签到")]), \
+                patch.object(autoclaw_daily, "refresh_account", return_value=True) as refresh:
+            new, ok, message = autoclaw_daily.do_checkin(self.account)
+        self.assertEqual((new, ok), (False, True))
+        self.assertIn("今天已签到", message)
+        refresh.assert_called_once()
 
 
 class PromotionTests(unittest.TestCase):
