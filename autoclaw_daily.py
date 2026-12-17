@@ -4,8 +4,12 @@
 🐾 AutoClaw 每日签到（国内版）· GitHub Actions 单文件脚本
 ------------------------------------------------------------
 原理：
-  AutoClaw 桌面端的「每日签到」走通用任务接口：
-    POST {userapi}/autoclaw-proxy/proxy/autoclaw-task-complete  {"task_id": "daily_signin"}
+  自 2026-12-17 起，上游下线了旧的通用任务接口
+  （/autoclaw-proxy/proxy/autoclaw-task-list 与 -task-complete 均返回 404），
+  签到改走 AutoClaw 2.6 客户端的「连续签到」卡片：
+    GET  {host}/asset-operation/api/v1/checkin/card   读卡片（连签天数 / 领取状态）
+    POST {host}/asset-operation/api/v1/checkin/claim  领取当天奖励 {"client_request_id": ...}
+  card 路由不可用时仍回落到旧任务接口，兼容上游回滚。
   token 过期（code 400000 / 410000）时，用 refresh_token 自动续期后重试。
   续期会轮换 token，新值写回本地状态文件；Actions 上用加密缓存跨运行保存。
 
@@ -51,6 +55,10 @@ except Exception:
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 USERAPI = "https://autoglm-acceleration-api.zhipuai.cn"
+# 2.6 签到卡片：国内 release 先走加速域名，autoglm-api.zhipuai.cn 作为备用（两条路由都在）
+CHECKIN_HOSTS = ("https://autoglm-acceleration-api.zhipuai.cn", "https://autoglm-api.zhipuai.cn")
+CHECKIN_CARD_PATH = "/asset-operation/api/v1/checkin/card"
+CHECKIN_CLAIM_PATH = "/asset-operation/api/v1/checkin/claim"
 TASK_COMPLETE_PATH = "/autoclaw-proxy/proxy/autoclaw-task-complete"
 TASK_LIST_PATH = "/autoclaw-proxy/proxy/autoclaw-task-list"
 REFRESH_PATH = "/userapi/v1/refresh"
@@ -63,6 +71,10 @@ TASK_ID = "daily_signin"
 APP_ID = "100003"
 APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
 CLIENT_VERSION = "1.18.5"
+# 签到卡片的 2.6 客户端指纹（官方 2.6.0 国内包；UA 缺了会被 WAF 拒绝）
+CHECKIN_VERSION = "2.6.0"
+CHECKIN_CHROME = "152.0.7977.130"
+CHECKIN_ELECTRON = "44.7.0"
 AUTH_EXPIRED_CODES = (410000, 400000, 401001)
 STORE_FILE = os.path.join(SCRIPT_DIR, "autoclaw_tokens.json")
 
@@ -171,6 +183,47 @@ def signed_headers(token):
     if token:
         headers["authorization"] = "Bearer %s" % token
     return headers
+
+
+def checkin_platform():
+    """X-Tm 与 Chromium UA 的平台段：官方桌面端 darwin=mac、win32=win、其余 linux。"""
+    system = host_platform.system().lower()
+    if system == "darwin":
+        return "mac", "Macintosh; Intel Mac OS X 10_15_7"
+    if system == "windows":
+        return "win", "Windows NT 10.0; Win64; x64"
+    return "linux", "X11; Linux x86_64"
+
+
+def checkin_headers(token):
+    """AutoClaw 2.6 客户端访问签到卡片的请求头（zwork/Chromium UA + 同一套 MD5 签名）。"""
+    timestamp = str(int(time.time()))
+    sign = hashlib.md5(("%s&%s&%s" % (APP_ID, timestamp, APP_KEY)).encode("utf-8")).hexdigest()
+    tm, ua_os = checkin_platform()
+    user_agent = ("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) zwork/%s "
+                  "Chrome/%s Electron/%s Safari/537.36"
+                  % (ua_os, CHECKIN_VERSION, CHECKIN_CHROME, CHECKIN_ELECTRON))
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": user_agent,
+        "X-Version": CHECKIN_VERSION,
+        "X-Tm": tm,
+        "X-Product": "autoclaw",
+        "X-Auth-Appid": APP_ID,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": sign,
+        "X-Lang": "zh-CN",
+        "X-Channel": "official",
+        "X-Request-ID": str(uuid.uuid4()),
+        "x-trace-id": str(uuid.uuid4()),
+    }
+    if token:
+        headers["Authorization"] = "Bearer %s" % token
+    return headers
+
+
+class AuthExpired(RuntimeError):
+    """签到卡片接口明确返回登录态失效，需要续期后重试。"""
 
 
 # ---------- token 存储与续期（续期会轮换 token，必须落盘才能二次运行） ----------
@@ -288,7 +341,140 @@ def auth_expired(payload, response):
     return payload.get("code") in AUTH_EXPIRED_CODES
 
 
+def _points_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return 0
+
+
+def card_streak(value):
+    """连签天数：卡片与领取结果里可能是数字，也可能是对象。"""
+    if isinstance(value, dict):
+        for key in ("projected_current_streak_days", "current_streak_days", "streak_days", "days"):
+            if value.get(key) is not None:
+                return _points_int(value[key])
+        return 0
+    return _points_int(value)
+
+
+def _claimed_message(prefix, amount, streak):
+    text = prefix
+    if prefix == "今天已签到" and amount > 0:
+        text += "，今日到账 %d 积分" % amount
+    elif amount > 0:
+        text += "，获得 %d 积分" % amount
+    if streak > 0:
+        text += "（连签 %d 天）" % streak
+    return text
+
+
+def checkin_via_card(account):
+    """AutoClaw 2.6 的连续签到卡片。
+
+    返回 (是否本次新签到, 是否无异常, 说明文字)；
+    所有 host 都没有这条路由时返回 None，交给旧任务接口兜底。
+    """
+    last_error = ""
+    for host in CHECKIN_HOSTS:
+        try:
+            response = request("GET", host + CHECKIN_CARD_PATH, headers=checkin_headers(account["access"]))
+        except Exception as error:
+            last_error = str(error)
+            continue
+        payload = json_of(response)
+        if auth_expired(payload, response):
+            raise AuthExpired()
+        code = payload.get("code")
+        if not isinstance(code, int) or response.status_code >= 500:
+            last_error = "card HTTP %s" % response.status_code
+            continue
+        if code != 0:
+            last_error = "card code=%s %s" % (code, first_text(payload.get("msg"), payload.get("message")))
+            continue
+        card = payload.get("data") if isinstance(payload.get("data"), dict) else None
+        if card is None:
+            last_error = "card 无 data"
+            continue
+        if card.get("card_visible") is not True:
+            return False, True, "当前没有可领取的签到奖励（卡片未开放）"
+
+        daily = card.get("daily") if isinstance(card.get("daily"), dict) else {}
+        streak = card_streak(daily.get("streak"))
+        amount = _points_int(card.get("claimed_amount"))
+        status = str(card.get("claim_status") or "")
+        if status == "claimed":
+            return False, True, _claimed_message("今天已签到", amount, streak)
+        if status == "processing":
+            return False, False, "签到奖励发放中，稍后再查"
+
+        try:
+            claimed_response = request("POST", host + CHECKIN_CLAIM_PATH,
+                                       headers=checkin_headers(account["access"]),
+                                       body={"client_request_id": str(uuid.uuid4())})
+        except Exception as error:
+            return False, False, "签到领取请求失败：%s" % error
+        claimed = json_of(claimed_response)
+        claimed_code = claimed.get("code")
+        if auth_expired(claimed, claimed_response):
+            raise AuthExpired()
+        if claimed_response.status_code != 200:
+            return False, False, "签到领取接口返回 HTTP %s" % claimed_response.status_code
+        if claimed_code != 0:
+            message = first_text(claimed.get("msg"), claimed.get("message")) or "签到领取失败"
+            if claimed_code == 650304:
+                return False, True, _claimed_message("今天已签到", amount, streak)
+            if claimed_code == 650301:
+                return False, True, "当前没有可参与的签到活动"
+            if claimed_code == 650302:
+                return False, False, "签到奖励发放中，稍后再查"
+            if claimed_code == 650303:
+                return False, False, "签到身份校验不可用，稍后重试"
+            return False, False, "签到领取失败 code=%s %s" % (claimed_code, message)
+
+        data = claimed.get("data") if isinstance(claimed.get("data"), dict) else {}
+        amount = _points_int(data.get("claimed_amount")) or amount
+        streak = card_streak(data.get("streak")) or streak
+        result = str(data.get("result") or "")
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        replayed = bool(items) and all(
+            isinstance(item, dict) and item.get("replayed") is True for item in items)
+        if result == "partial_success":
+            return True, False, _claimed_message("签到部分到账", amount, streak) + "，其余稍后重试"
+        if result and result != "success":
+            return False, False, "签到领取失败（%s）" % result
+        if replayed:
+            return False, True, _claimed_message("今天已签到", amount, streak)
+        return True, True, _claimed_message("签到成功", amount, streak)
+
+    if last_error:
+        log("   ⚠️ 签到卡片接口不可用（%s），尝试旧任务接口" % last_error)
+    return None
+
+
 def do_checkin(account):
+    """先走 2.6 签到卡片；路由不存在时回落到旧任务接口。"""
+    for attempt in (0, 1):
+        try:
+            result = checkin_via_card(account)
+        except AuthExpired:
+            if attempt == 0 and account.get("refresh"):
+                try:
+                    refresh_account(account)
+                    continue
+                except Exception as error:
+                    return False, False, "登录态已过期且续期失败：%s" % error
+            return False, False, "登录态已过期，请重新运行 autoclaw_login.py 登录并更新 AUTOCLAW_TOKENS"
+        if result is not None:
+            return result
+        break
+    return legacy_task_checkin(account)
+
+
+def legacy_task_checkin(account):
     """返回 (是否本次新签到, 是否无异常, 说明文字)。"""
     response = call_task_complete(account)
     payload = json_of(response)
